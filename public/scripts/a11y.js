@@ -1,5 +1,23 @@
+import {
+    chat,
+    isChatSaving,
+    this_edit_mes_id,
+    animation_duration,
+} from '../script.js';
+import { t } from './i18n.js';
+import { debounce } from './utils.js';
+import { eventSource, event_types } from './events.js';
+import { focusTrap } from '../lib.js';
+import { callGenericPopup, POPUP_TYPE } from './popup.js';
+
 /** @type {boolean} Global flag indicating if accessibility enhancements are active. */
 let isA11yEnabled = true;
+
+/** @type {boolean} Tracks if the AI is currently generating a response to prevent duplicate announcements. */
+let isAiGenerating = false;
+
+/** @type {any} Tracks the currently active focus trap for drawers/popups. */
+let currentFocusTrap = null;
 
 const DEBUG_FOCUS = false;
 
@@ -235,6 +253,77 @@ function applyGenericA11yRules(rootElement) {
  */
 const SpecificProcessors = {
     /**
+     * Enhances chat messages by turning them into semantic `<article>` elements.
+     * Links character names and message text via `aria-labelledby`.
+     * Hides redundant visual elements (drag handles, timers) from screen readers.
+     *
+     * @param {Element|Document} root - The root container to process.
+     */
+    chat: (root) => {
+        const $root = $(root);
+        const $messages = $root.find('#chat .mes').addBack('#chat .mes');
+
+        $messages.each(function () {
+            const $mes = $(this);
+            // Skip messages that have already been processed
+            if ($mes.hasClass('a11y-refactored')) return;
+
+            const $nameText = $mes.find('.name_text');
+            const charName = $nameText.text() || 'System';
+            const isUser = $mes.attr('is_user') === 'true';
+            const timestamp = $mes.find('.timestamp').text().trim();
+            const isLast = $mes.is(':last-child');
+
+            // Generate unique IDs for the heading (name) and the message body
+            let headingId = $nameText.attr('id');
+            if (!headingId && $nameText.length) {
+                headingId =
+                    'mes-heading-' + Math.random().toString(36).substr(2, 5);
+                $nameText.attr('id', headingId);
+            }
+
+            const $mesText = $mes.find('.mes_text');
+            let textId = $mesText.attr('id');
+            if (!textId && $mesText.length) {
+                textId = 'mes-text-' + Math.random().toString(36).substr(2, 5);
+                $mesText.attr('id', textId);
+            }
+
+            // Bind the heading and text to the article wrapper so screen readers read them together
+            let labelledby = [];
+            if (headingId) labelledby.push(headingId);
+            if (textId) labelledby.push(textId);
+
+            $mes.attr({
+                role: 'article',
+                // Only make the last message initially focusable to implement "Roving Tabindex"
+                tabindex: isLast ? '0' : '-1',
+                'aria-labelledby':
+                    labelledby.length > 0 ? labelledby.join(' ') : undefined,
+            }).addClass('a11y-refactored');
+
+            // Make the character name a semantic heading
+            if ($nameText.length) {
+                const youStr = t`You`;
+                $nameText.attr({
+                    role: 'heading',
+                    'aria-level': '3',
+                    'aria-label': `${isUser ? youStr : charName} ${timestamp ? ', ' + timestamp : ''}`,
+                });
+            }
+
+            // Label the swipe buttons for alternative greetings/swipes
+            $mes.find('.swipe_left').attr('aria-label', t`Swipe Left`);
+            $mes.find('.swipe_right').attr('aria-label', t`Swipe Right`);
+
+            // Hide visual clutter from screen readers (they don't need to read the drag handle or internal IDs)
+            $mes.find(
+                '.mesIDDisplay, .drag-handle, .swipes-counter, .mes_timer, .timestamp',
+            ).attr('aria-hidden', 'true');
+        });
+    },
+
+    /**
      * Dynamically finds and links form inputs (range sliders, textboxes, dropdowns)
      * with their visible textual labels using `aria-labelledby` and `aria-describedby`.
      *
@@ -444,6 +533,115 @@ const SpecificProcessors = {
                 if (title) $btn.attr('aria-label', `Remove ${title}`);
             });
     },
+
+    /**
+     * Processes inline collapsible drawers (accordions).
+     * Adds `aria-expanded` and links the toggle button to the content via `aria-controls`.
+     */
+    drawers: (root) => {
+        const $root = $(root);
+        $root
+            .find('.inline-drawer')
+            .addBack('.inline-drawer')
+            .each(function () {
+                const $drawer = $(this);
+                const $header = $drawer.children('.inline-drawer-toggle');
+                if ($header.attr('aria-controls')) return;
+
+                const $content = $drawer.children('.inline-drawer-content');
+                const $icon = $header.find('.inline-drawer-icon');
+                if (!$content.length || !$header.length) return;
+
+                let contentId = $content.attr('id');
+                if (!contentId) {
+                    contentId =
+                        'drawer-' + Math.random().toString(36).substr(2, 6);
+                    $content.attr('id', contentId);
+                }
+                const isExpanded = $content.is(':visible');
+
+                $header.attr({
+                    role: 'button',
+                    tabindex: '0',
+                    'aria-expanded': isExpanded ? 'true' : 'false',
+                    'aria-controls': contentId,
+                });
+
+                $icon
+                    .attr({ 'aria-hidden': 'true', tabindex: '-1' })
+                    .removeAttr('role');
+
+                const $title = $header.find('b, strong, span').first();
+                if ($title.length) {
+                    const titleId = $title.attr('id') || 'title-' + contentId;
+                    $title.attr('id', titleId);
+                    $header.attr('aria-labelledby', titleId);
+                }
+            });
+    },
+
+    /**
+     * Enhances side navigation panels and character setting specific UI elements.
+     */
+    navAndCharPanel: (root) => {
+        const $root = $(root);
+
+        // Pin/Unpin Panel Buttons
+        $root
+            .find('#lm_button_panel_pin_div, #rm_button_panel_pin_div')
+            .addBack('#lm_button_panel_pin_div, #rm_button_panel_pin_div')
+            .each(function () {
+                const $container = $(this);
+                const $btnDiv = $container.find('.right_menu_button');
+                if ($btnDiv.attr('aria-pressed')) return;
+
+                const $checkbox = $container.find('input[type="checkbox"]');
+                const title = $container.attr('title') || 'Pin Panel';
+                const isChecked = $checkbox.prop('checked');
+                $btnDiv
+                    .attr('aria-label', title)
+                    .attr('aria-pressed', isChecked ? 'true' : 'false');
+            });
+
+        // Add aria-labels to right menu buttons that only have titles
+        const charPanelSelectors =
+            '#rm_button_bar .menu_button, #rm_button_bar .right_menu_button, #HotSwapWrapper .hotswap, #rm_button_characters';
+        $root
+            .find(charPanelSelectors)
+            .addBack(charPanelSelectors)
+            .each(function () {
+                const $btn = $(this);
+                if ($btn.attr('aria-label')) return;
+                const title =
+                    $btn.attr('title') ||
+                    $btn.attr('data-i18n-title') ||
+                    $btn.attr('data-original-title');
+                if (title) $btn.attr('aria-label', title.split('\n')[0].trim());
+            });
+
+        // World Info / Lorebook Selectors
+        $root
+            .find('.character_world_info_selector, .chat_world_info_selector')
+            .addBack(
+                '.character_world_info_selector, .chat_world_info_selector',
+            )
+            .each(function () {
+                const $el = $(this);
+                if ($el.attr('aria-labelledby')) return;
+
+                const $container = $el.closest('.range-block');
+                const $label = $container
+                    .find('.range-block-title h3, .range-block-title h4')
+                    .first();
+                if ($label.length) {
+                    const labelId =
+                        $label.attr('id') ||
+                        'lbl-wi-' + Math.random().toString(36).substr(2, 5);
+                    $label.attr('id', labelId);
+                    $el.attr('aria-labelledby', labelId);
+                }
+            });
+    },
 };
 
 /**
@@ -531,6 +729,56 @@ export function announceA11y(text, force = false) {
 }
 
 /**
+ * Manages focus when expanding/collapsing side drawers (Inline Drawers).
+ * Ensures keyboard focus doesn't get lost or trapped incorrectly.
+ *
+ * @param {JQuery} triggerButton - The button user clicked to toggle drawer.
+ * @param {HTMLElement} drawerElement - The content element of the drawer.
+ * @param {boolean} isOpening - Whether the drawer is opening or closing.
+ */
+export function handleDrawerFocus(triggerButton, drawerElement, isOpening) {
+    if (!isA11yEnabled) return;
+
+    if (isOpening) {
+        triggerButton.attr('aria-expanded', 'true');
+
+        if (currentFocusTrap) {
+            try {
+                currentFocusTrap.deactivate();
+            } catch (e) {
+                console.warn('Focus trap error', e);
+            }
+        }
+
+        if (focusTrap && drawerElement) {
+            currentFocusTrap = focusTrap.createFocusTrap(drawerElement, {
+                initialFocus: false,
+                fallbackFocus: drawerElement,
+                escapeDeactivates: false,
+                clickOutsideDeactivates: true,
+                returnFocusOnDeactivate: false,
+            });
+            setTimeout(() => {
+                try {
+                    currentFocusTrap.activate();
+                } catch (e) {
+                    console.warn('Trap activate failed', e);
+                }
+            }, 100);
+        }
+    } else {
+        triggerButton.attr('aria-expanded', 'false');
+        if (currentFocusTrap) {
+            try {
+                currentFocusTrap.deactivate();
+            } catch (e) {}
+            currentFocusTrap = null;
+        }
+        triggerButton.trigger('focus');
+    }
+}
+
+/**
  * Removes all accessibility enhancements, attributes, and listeners.
  */
 function cleanupA11y() {
@@ -546,6 +794,11 @@ function cleanupA11y() {
 
     $('[id^="st-a11y-"]').removeAttr('id');
     $('[id^="label-st-a11y-"]').removeAttr('id');
+    $('[id^="drawer-"]').removeAttr('id');
+    $('[id^="title-drawer-"]').removeAttr('id');
+
+    // Remove chat message specific classes
+    $('.a11y-refactored').removeClass('a11y-refactored');
 
     logDebug('cleanupA11y', 'Accessibility features cleaned up.');
 }
@@ -575,6 +828,184 @@ export function setAccessibilityEnabled(enabled) {
 export function initAccessibility() {
     applyGenericA11yRules(document.body);
     enhanceSpecificA11y(document.body);
+
+    /**
+     * Helper to move keyboard focus between chat messages.
+     * Implements the "Roving Tabindex" pattern manually.
+     */
+    const moveMessageFocus = ($current, $target) => {
+        if ($target.length) {
+            $current.attr('tabindex', '-1');
+            $target.attr('tabindex', '0').trigger('focus');
+            $target[0].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+    };
+
+    // Chat messages keyboard navigation (Up/Down arrows to move between messages)
+    $(document).on('keydown', '#chat .mes', function (e) {
+        if (!isA11yEnabled) return;
+        if (e.target !== this) return; // Ignore events bubbling up from inputs inside the message
+
+        const $this = $(this);
+        const $allMessages = $('#chat .mes:visible');
+        const index = $allMessages.index($this);
+
+        switch (e.key) {
+            case 'ArrowDown':
+                e.preventDefault();
+                if (index < $allMessages.length - 1) {
+                    moveMessageFocus($this, $allMessages.eq(index + 1));
+                }
+                break;
+            case 'ArrowUp':
+                e.preventDefault();
+                if (index > 0) {
+                    moveMessageFocus($this, $allMessages.eq(index - 1));
+                }
+                break;
+            case 'Escape':
+                e.preventDefault();
+                $('#send_textarea').trigger('focus');
+                announceA11y(t`Returned to text input`);
+                break;
+        }
+    });
+
+    // Announce when AI starts generating a response
+    eventSource.on(event_types.GENERATION_STARTED, (context) => {
+        if (!isA11yEnabled) return;
+
+        const typeStr =
+            typeof context === 'string' ? context : context?.type || 'normal';
+        const isQuiet =
+            typeof context === 'string'
+                ? context === 'quiet'
+                : context?.quiet || false;
+
+        // Skip quiet generations (e.g., summarize, classify) so we don't spam the user
+        if (
+            isQuiet ||
+            typeStr === 'quiet' ||
+            typeStr === 'summarize' ||
+            typeStr === 'classify'
+        )
+            return;
+
+        if (!isAiGenerating) {
+            isAiGenerating = true;
+            announceA11y(t`AI is generating response...`);
+            // Attempt to move focus to the Stop button
+            setTimeout(() => {
+                const stopBtn = document.getElementById('mes_stop');
+                if (stopBtn && stopBtn.offsetParent !== null) stopBtn.focus();
+            }, 50);
+        }
+    });
+
+    // Announce when the AI has finished rendering the message
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, (mid) => {
+        if (!isA11yEnabled) return;
+        isAiGenerating = false;
+
+        const msg = /** @type {any} */ (chat[mid]);
+        if (msg) announceA11y(t`AI has replied: ${msg.mes}`);
+
+        // Update Roving Tabindex so the newest message is focusable
+        $('#chat .mes').attr('tabindex', '-1');
+        $('#chat .mes').last().attr('tabindex', '0');
+
+        // Return focus to the input box ready for the user's next reply
+        $('#send_textarea').trigger('focus');
+    });
+
+    // Announce if generation is manually stopped
+    eventSource.on(event_types.GENERATION_STOPPED, () => {
+        if (!isA11yEnabled) return;
+        isAiGenerating = false;
+        announceA11y(t`AI generation stopped.`);
+        $('#send_textarea').trigger('focus');
+    });
+
+    // Announce when left/right panels are pinned or unpinned
+    $(document).on(
+        'change',
+        '#lm_button_panel_pin, #rm_button_panel_pin',
+        function () {
+            if (!isA11yEnabled) return;
+            const $checkbox = $(this);
+            const $container = $checkbox.parent();
+            const $btnDiv = $container.find('.right_menu_button');
+            const isChecked = $checkbox.prop('checked');
+
+            $btnDiv.attr('aria-pressed', isChecked ? 'true' : 'false');
+
+            const panelName =
+                $checkbox.attr('id') === 'lm_button_panel_pin'
+                    ? t`AI Configuration`
+                    : t`Character Management`;
+            const status = isChecked ? t`Locked open` : t`Unlocked`;
+            announceA11y(`${panelName} panel ${status}`);
+        },
+    );
+
+    /**
+     * Defines ARIA landmarks to allow screen reader users to quickly jump
+     * between major sections of the app using shortcut keys.
+     */
+    const setupLandmarks = () => {
+        $('#top-settings-holder').attr({
+            role: 'banner',
+            'aria-label': 'Main Navigation',
+        });
+        $('#left-nav-panel').attr({
+            role: 'region',
+            'aria-label': 'AI Configuration',
+        });
+        $('#right-nav-panel').attr({
+            role: 'region',
+            'aria-label': 'Character Management',
+        });
+        $('#sheld').attr({ role: 'main', 'aria-label': 'Chat Log' });
+        $('#send_form').attr({ role: 'form', 'aria-label': 'Message Input' });
+    };
+    setupLandmarks();
+
+    // Global keyboard shortcuts for layout navigation
+    $(document).on('keydown', function (e) {
+        if (!isA11yEnabled || e.key !== 'Escape') return;
+
+        // If in text area, Escape jumps to the left navigation panel
+        if ($(e.target).is('#send_textarea')) {
+            e.preventDefault();
+            $('#leftNavDrawerIcon').trigger('focus');
+            announceA11y(t`Focus moved to Navigation Bar`);
+            return;
+        }
+
+        // If inside left nav, Escape jumps to Chat Input (or closes nav if unpinned)
+        if ($(e.target).closest('#left-nav-panel').length) {
+            if ($('#lm_button_panel_pin').is(':checked')) {
+                e.preventDefault();
+                $('#send_textarea').trigger('focus');
+                announceA11y(t`Focus moved to Chat Input`);
+            } else {
+                setTimeout(() => $('#leftNavDrawerIcon').trigger('focus'), 50);
+            }
+            return;
+        }
+
+        // If inside right nav, Escape jumps to Chat Input (or closes nav if unpinned)
+        if ($(e.target).closest('#right-nav-panel').length) {
+            if ($('#rm_button_panel_pin').is(':checked')) {
+                e.preventDefault();
+                $('#send_textarea').trigger('focus');
+                announceA11y(t`Focus moved to Chat Input`);
+            } else {
+                setTimeout(() => $('#rightNavDrawerIcon').trigger('focus'), 50);
+            }
+            return;
+        }
+    });
 
     logDebug('initAccessibility', 'Accessibility module initialized.');
 }
